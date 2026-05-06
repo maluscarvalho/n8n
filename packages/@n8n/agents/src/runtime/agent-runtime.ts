@@ -9,14 +9,18 @@ import type {
 	AgentRunState,
 	AnthropicThinkingConfig,
 	BuiltMemory,
+	BuiltObservationStore,
 	BuiltProviderTool,
 	BuiltTelemetry,
 	BuiltTool,
+	ObserveFn,
 	CheckpointStore,
 	FinishReason,
 	GenerateResult,
 	GoogleThinkingConfig,
+	ObservationalMemoryConfig,
 	OpenAIThinkingConfig,
+	ScopeKind,
 	PendingToolCall,
 	RunOptions,
 	SemanticRecallConfig,
@@ -29,11 +33,14 @@ import type {
 	TokenUsage,
 	XaiThinkingConfig,
 } from '../types';
+import { BackgroundTaskTracker } from './background-task-tracker';
 import { AgentEventBus } from './event-bus';
 import { saveMessagesToThread } from './memory-store';
 import { AgentMessageList, type SerializedMessageList } from './message-list';
 import { fromAiFinishReason, fromAiMessages } from './messages';
 import { createEmbeddingModel, createModel } from './model-factory';
+import { runObservationalCycle, type RunObservationalCycleOpts } from './observational-cycle';
+import { loadObservationalMemoryContext, resolveObservationalScope } from './observational-memory';
 import { generateRunId, RunStateManager } from './run-state';
 import {
 	accumulateUsage,
@@ -92,6 +99,7 @@ export interface AgentRuntimeConfig {
 	/** Number of tool calls to execute concurrently. Default `1` (sequential). */
 	toolCallConcurrency?: number;
 	titleGeneration?: TitleGenerationConfig;
+	observationalMemory?: ObservationalMemoryConfig;
 	telemetry?: BuiltTelemetry;
 }
 
@@ -214,6 +222,8 @@ export class AgentRuntime {
 
 	private modelCost: ModelCost | undefined;
 
+	private backgroundTasks = new BackgroundTaskTracker();
+
 	/** Resolved telemetry for the current run (own config or inherited from parent). */
 
 	constructor(config: AgentRuntimeConfig) {
@@ -226,6 +236,32 @@ export class AgentRuntime {
 			messageList: EMPTY_MESSAGE_LIST,
 			pendingToolCalls: {},
 		};
+	}
+
+	/**
+	 * Wait for in-flight background tasks (title generation, future
+	 * observer cycles) to settle. Safe to call multiple times.
+	 */
+	async dispose(): Promise<void> {
+		await this.backgroundTasks.flush();
+	}
+
+	/**
+	 * Schedule an observational-memory cycle to run via the background-task
+	 * tracker. Returns immediately; callers do not await. Errors inside the
+	 * cycle are caught by `runObservationalCycle` and emitted via
+	 * `AgentEvent.Error` with `source: 'observer' | 'compactor'`.
+	 *
+	 * Used by `Agent.reflectInBackground(...)` so consumers (e.g. the cli's
+	 * post-stream trigger) can fire-and-forget without blocking the response.
+	 */
+	scheduleBackgroundCycle(opts: RunObservationalCycleOpts): void {
+		this.backgroundTasks.track(
+			runObservationalCycle(opts).then(
+				() => undefined,
+				() => undefined,
+			),
+		);
 	}
 
 	/** Return the latest state snapshot. */
@@ -430,6 +466,9 @@ export class AgentRuntime {
 
 		// Attach working memory to the list — forLlm() appends it to the system prompt.
 		await this.setListWorkingMemoryConfig(list, options?.persistence);
+
+		// Attach observational memory section (rolling summary + uncompacted tail).
+		await this.setListObservationalMemoryConfig(list, options?.persistence);
 
 		list.addInput(input);
 		return list;
@@ -685,6 +724,7 @@ export class AgentRuntime {
 			}
 
 			this.eventBus.emit({ type: AgentEvent.TurnStart });
+			this.maybeDispatchObservationalCatchup(options);
 
 			const result = await generateText({
 				model,
@@ -771,6 +811,7 @@ export class AgentRuntime {
 				agentModel: this.config.model,
 				turnDelta: list.turnDelta(),
 			});
+			this.backgroundTasks.track(titlePromise);
 			if (this.config.titleGeneration.sync) {
 				await titlePromise;
 			}
@@ -940,6 +981,7 @@ export class AgentRuntime {
 			if (await handleAbort()) return;
 
 			this.eventBus.emit({ type: AgentEvent.TurnStart });
+			this.maybeDispatchObservationalCatchup(options);
 			const messages = list.forLlm(effectiveInstructions, this.config.instructionProviderOptions);
 			const result = streamText({
 				model,
@@ -1089,6 +1131,7 @@ export class AgentRuntime {
 					agentModel: this.config.model,
 					turnDelta: list.turnDelta(),
 				});
+				this.backgroundTasks.track(titlePromise);
 				if (this.config.titleGeneration.sync) {
 					await titlePromise;
 				}
@@ -1801,6 +1844,109 @@ export class AgentRuntime {
 			state: wmState,
 			...(wmParams.instruction !== undefined && { instruction: wmParams.instruction }),
 		};
+	}
+
+	private async setListObservationalMemoryConfig(
+		list: AgentMessageList,
+		options: AgentPersistenceOptions | undefined,
+	) {
+		if (!this.config.observationalMemory || !options?.threadId || !this.config.memory) return;
+		// Memory builder validation guarantees the backend implements
+		// BuiltObservationStore when observationalMemory is configured.
+		const store = this.config.memory as BuiltMemory & BuiltObservationStore;
+		const { scopeKind, scopeId } = resolveObservationalScope(
+			this.config.observationalMemory,
+			options,
+		);
+		const ctx = await loadObservationalMemoryContext(
+			store,
+			this.config.observationalMemory,
+			scopeKind,
+			scopeId,
+		);
+		if (ctx) list.observationalMemory = ctx;
+	}
+
+	/**
+	 * Lazy fallback at TurnStart: if the cursor is behind the latest
+	 * persisted message, dispatch a catch-up cycle so observations from
+	 * any prior run that didn't observe (restart, no trigger configured)
+	 * eventually land. The cycle runs via the background-task tracker;
+	 * its result lands one turn later — the *current* turn's prompt was
+	 * already assembled by buildMessageList. Repeated dispatches across
+	 * turns within the same run are safe: the per-scope lock skips
+	 * duplicates, and a no-delta cycle returns early.
+	 */
+	private maybeDispatchObservationalCatchup(options: RunOptions | undefined): void {
+		const obsConfig = this.config.observationalMemory;
+		const observe = obsConfig?.observe;
+		const memory = this.config.memory;
+		const persistence = options?.persistence;
+		if (!obsConfig || !observe || !memory || !persistence?.threadId) return;
+		if (typeof (memory as Partial<BuiltObservationStore>).appendObservations !== 'function') {
+			return;
+		}
+		const store = memory as BuiltMemory & BuiltObservationStore;
+		const { scopeKind, scopeId } = resolveObservationalScope(obsConfig, persistence);
+		this.backgroundTasks.track(
+			this.runCatchupIfBehind(store, obsConfig, observe, scopeKind, scopeId, persistence.threadId),
+		);
+	}
+
+	private async runCatchupIfBehind(
+		store: BuiltMemory & BuiltObservationStore,
+		obsConfig: ObservationalMemoryConfig,
+		observe: ObserveFn,
+		scopeKind: ScopeKind,
+		scopeId: string,
+		threadId: string,
+	): Promise<void> {
+		// "Behind" detection: compare the cursor's keyset `(lastObservedAt,
+		// lastObservedMessageId)` against the latest message on this thread.
+		// Cross-thread scopes still use this thread's last message as a
+		// conservative trigger — a turn just landed on this thread, so the
+		// scope may have new work.
+		const [cursor, latest] = await Promise.all([
+			store.getCursor(scopeKind, scopeId),
+			store.getMessages(threadId, { limit: 1 }),
+		]);
+		if (latest.length === 0) return;
+		const latestMessage = latest[0];
+		if (cursor) {
+			const cmp = latestMessage.createdAt.getTime() - cursor.lastObservedAt.getTime();
+			const ahead = cmp > 0 || (cmp === 0 && latestMessage.id > cursor.lastObservedMessageId);
+			if (!ahead) return;
+		}
+
+		await runObservationalCycle({
+			memory: store,
+			scopeKind,
+			scopeId,
+			observe,
+			...(obsConfig.compact !== undefined && { compact: obsConfig.compact }),
+			...(obsConfig.compactionMinObservations !== undefined && {
+				compactionMinObservations: obsConfig.compactionMinObservations,
+			}),
+			...(obsConfig.compactionIdleMs !== undefined && {
+				compactionIdleMs: obsConfig.compactionIdleMs,
+			}),
+			...(obsConfig.compactionBurstThreshold !== undefined && {
+				compactionBurstThreshold: obsConfig.compactionBurstThreshold,
+			}),
+			...(obsConfig.lockTtlMs !== undefined && { lockTtlMs: obsConfig.lockTtlMs }),
+			...(this.config.telemetry !== undefined && { telemetry: this.config.telemetry }),
+			eventBus: this.eventBus,
+		});
+	}
+
+	/**
+	 * Configured telemetry handle (build-time). Run-time inheritance via
+	 * `ExecutionOptions.parentTelemetry` only applies inside an active
+	 * agentic loop; out-of-band callers like `agent.reflect()` see the
+	 * builder-time value.
+	 */
+	getConfiguredTelemetry(): BuiltTelemetry | undefined {
+		return this.config.telemetry;
 	}
 
 	private resolveWorkingMemoryParams(options: AgentPersistenceOptions | undefined) {
