@@ -227,8 +227,10 @@ function buildPlannedTaskConversationContext(
 		`Plan run id: ${graph.planRunId}`,
 	];
 
-	if (task.workflowId) {
-		parts.push(`Target workflow id: ${task.workflowId}`);
+	const targetWorkflowId =
+		task.kind === 'build-workflow' ? task.handoff.input.workflowId : undefined;
+	if (targetWorkflowId) {
+		parts.push(`Target workflow id: ${targetWorkflowId}`);
 	}
 
 	const dependencies = graph.tasks.filter((candidate) => task.deps.includes(candidate.id));
@@ -285,6 +287,38 @@ interface MessageTraceFinalization {
 	outputs?: Record<string, unknown>;
 	metadata?: Record<string, unknown>;
 	error?: string;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function projectOutcomeForFollowUp(outcome: PlannedTaskRecord['outcome']): unknown {
+	if (!isPlainObject(outcome)) return outcome;
+	const payload = outcome.payload;
+	if (outcome.kind === 'build-workflow' && isPlainObject(payload)) {
+		return {
+			...payload,
+			subAgent: {
+				taskKey: outcome.taskKey,
+				status: outcome.status,
+				resultText: outcome.resultText,
+				durationMs: outcome.durationMs,
+				toolCallCount: outcome.toolCallCount,
+				toolErrorCount: outcome.toolErrorCount,
+				blockers: outcome.blockers,
+				stoppingReason: outcome.stoppingReason,
+			},
+		};
+	}
+	return outcome;
+}
+
+function workflowIdFromOutcome(outcome: PlannedTaskRecord['outcome']): string | undefined {
+	const projected = projectOutcomeForFollowUp(outcome);
+	if (!isPlainObject(projected)) return undefined;
+	const workflowId = projected.workflowId;
+	return typeof workflowId === 'string' && workflowId.length > 0 ? workflowId : undefined;
 }
 
 /** Collapse the frontend's typed confirmation union into the flat payload
@@ -1505,7 +1539,7 @@ export class InstanceAiService {
 				status: task.status,
 				result: task.result,
 				error: task.error,
-				outcome: task.outcome,
+				outcome: projectOutcomeForFollowUp(task.outcome),
 			})),
 		};
 
@@ -1519,21 +1553,22 @@ export class InstanceAiService {
 			};
 		}
 
-		if (options.checkpoint) {
+		if (options.checkpoint?.kind === 'checkpoint') {
+			const checkpoint = options.checkpoint;
 			const depOutcomes = graph.tasks
-				.filter((t) => options.checkpoint!.deps.includes(t.id))
+				.filter((t) => checkpoint.deps.includes(t.id))
 				.map((t) => ({
 					id: t.id,
 					title: t.title,
 					kind: t.kind,
 					status: t.status,
 					result: t.result,
-					outcome: t.outcome,
+					outcome: projectOutcomeForFollowUp(t.outcome),
 				}));
 			payload.checkpoint = {
-				id: options.checkpoint.id,
-				title: options.checkpoint.title,
-				instructions: options.checkpoint.spec,
+				id: checkpoint.id,
+				title: checkpoint.title,
+				instructions: checkpoint.spec,
 				dependsOn: depOutcomes,
 			};
 		}
@@ -2149,6 +2184,8 @@ export class InstanceAiService {
 		context: OrchestrationContext,
 		graph?: PlannedTaskGraph,
 	): Promise<void> {
+		if (task.kind === 'checkpoint' || task.handoff === undefined) return;
+
 		// Plan approval authorizes the task-family's non-destructive tools,
 		// so the sub-agent can execute without a redundant second confirmation.
 		const taskContext = this.createPlannedTaskContext(task.kind, context);
@@ -2157,38 +2194,50 @@ export class InstanceAiService {
 		let started: { taskId: string; agentId: string; result: string } | null = null;
 
 		switch (task.kind) {
-			case 'build-workflow':
+			case 'build-workflow': {
+				const { handoff } = task;
 				started = await startBuildWorkflowAgentTask(taskContext, {
-					task: task.spec,
-					workflowId: task.workflowId,
+					task: handoff.input.goal,
+					workflowId: handoff.input.workflowId,
 					plannedTaskId: task.id,
+					handoff,
 					conversationContext,
 				});
 				break;
-			case 'manage-data-tables':
+			}
+			case 'manage-data-tables': {
+				const { handoff } = task;
 				started = await startDataTableAgentTask(taskContext, {
-					task: task.spec,
+					task: handoff.input.goal,
 					plannedTaskId: task.id,
+					handoff,
 					conversationContext,
 				});
 				break;
-			case 'research':
+			}
+			case 'research': {
+				const { handoff } = task;
 				started = await startResearchAgentTask(taskContext, {
-					goal: task.title,
-					constraints: task.spec,
+					goal: handoff.input.goal,
+					constraints: handoff.input.constraints,
 					plannedTaskId: task.id,
+					handoff,
 					conversationContext,
 				});
 				break;
-			case 'delegate':
+			}
+			case 'delegate': {
+				const { handoff } = task;
 				started = await startDetachedDelegateTask(taskContext, {
 					title: task.title,
-					spec: task.spec,
-					tools: task.tools ?? [],
+					spec: handoff.input.goal,
+					tools: handoff.input.toolNames,
 					plannedTaskId: task.id,
+					handoff,
 					conversationContext,
 				});
 				break;
+			}
 		}
 
 		if (!started?.taskId) {
@@ -2215,7 +2264,7 @@ export class InstanceAiService {
 	 * with the correct permissions, preventing cross-task leakage.
 	 */
 	private createPlannedTaskContext(
-		kind: PlannedTaskRecord['kind'],
+		kind: Exclude<PlannedTaskRecord['kind'], 'checkpoint'>,
 		context: OrchestrationContext,
 	): OrchestrationContext {
 		if (!context.domainContext) return context;
@@ -2251,8 +2300,8 @@ export class InstanceAiService {
 			const allowed = new Set<string>();
 			for (const task of graph.tasks) {
 				if (!deps.has(task.id)) continue;
-				const workflowId = task.outcome?.workflowId;
-				if (typeof workflowId === 'string' && workflowId.length > 0) {
+				const workflowId = workflowIdFromOutcome(task.outcome);
+				if (workflowId) {
 					allowed.add(workflowId);
 				}
 			}
@@ -3687,7 +3736,7 @@ export class InstanceAiService {
 								role: opts.role,
 								status: task.result ? 'completed' : task.error ? 'failed' : 'finished',
 								result: task.result ?? undefined,
-								outcome: task.outcome ?? undefined,
+								outcome: projectOutcomeForFollowUp(task.outcome),
 								error: task.error ?? undefined,
 							},
 							null,
