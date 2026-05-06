@@ -28,8 +28,6 @@ export interface Observation {
 	durationMs: number | null;
 	schemaVersion: number;
 	createdAt: Date;
-	/** Soft-flag set by the compactor; `null` until then. */
-	compactedAt: Date | null;
 }
 
 /** Shape passed to `appendObservations`. `id` is backend-assigned. */
@@ -89,6 +87,12 @@ export type ObserveFn = (ctx: {
 export type CompactFn = (ctx: {
 	uncompactedRows: Observation[];
 	previousSummary: string | null;
+	/**
+	 * Returns the most-recent N summary texts for this scope, oldest-first
+	 * and excluding the previous-summary already passed in `previousSummary`.
+	 * Empty array if no prior summaries exist. Default N = 5.
+	 */
+	getSummaryHistory: () => Promise<string[]>;
 	telemetry: BuiltTelemetry | undefined;
 }) => Promise<{ summary: NewObservation }>;
 
@@ -117,18 +121,16 @@ export type FormatContextFn = (ctx: {
 export interface BuiltObservationStore {
 	/**
 	 * Append observation rows for a scope. Backends assign `id` and return the
-	 * persisted shape. Append-only; rows are not mutated after insert except
-	 * via {@link BuiltObservationStore.markObservationsCompacted}.
+	 * persisted shape.
 	 */
 	appendObservations(rows: NewObservation[]): Promise<Observation[]>;
 	/**
 	 * Query observations for a scope. Filters compose: `since`, when supplied,
 	 * returns only rows strictly after the keyset `(createdAt, id) >
 	 * (since.sinceCreatedAt, since.sinceObservationId)`; `kindIs` matches
-	 * `kind` exactly; `onlyUncompacted` excludes rows with `compactedAt` set;
-	 * `schemaVersionAtMost` excludes rows whose `schemaVersion` exceeds the
-	 * caller's supported version. Results are ordered by `(createdAt, id)`
-	 * ascending.
+	 * `kind` exactly; `schemaVersionAtMost` excludes rows whose `schemaVersion`
+	 * exceeds the caller's supported version. Results are ordered by
+	 * `(createdAt, id)` ascending.
 	 */
 	getObservations(opts: {
 		scopeKind: ScopeKind;
@@ -137,7 +139,6 @@ export interface BuiltObservationStore {
 		kindIs?: string;
 		limit?: number;
 		schemaVersionAtMost?: number;
-		onlyUncompacted?: boolean;
 	}): Promise<Observation[]>;
 	/**
 	 * Read the message delta the observer needs to process for a given scope.
@@ -157,8 +158,8 @@ export interface BuiltObservationStore {
 		scopeId: string,
 		opts?: { since?: { sinceCreatedAt: Date; sinceMessageId: string } },
 	): Promise<AgentDbMessage[]>;
-	/** Soft-flag the given rows as compacted; idempotent. */
-	markObservationsCompacted(ids: string[], compactedAt: Date): Promise<void>;
+	/** Hard-delete the given rows. Idempotent: missing ids are ignored. */
+	deleteObservations(ids: string[]): Promise<void>;
 	/** Read the cursor for a scope; `null` if none has been written yet. */
 	getCursor(scopeKind: ScopeKind, scopeId: string): Promise<ObservationCursor | null>;
 	/**
@@ -222,20 +223,15 @@ export interface ObservationalMemoryConfig {
 	 */
 	getScope?: ResolveObservationalScope;
 	/**
-	 * Minimum number of queued (uncompacted) observations required before
-	 * the compactor can fire. When unset, the count gate is disabled.
-	 */
-	compactionMinObservations?: number;
-	/**
-	 * Minimum elapsed time (ms) since the last compaction before another
-	 * one can fire. When unset, the idle gate is disabled. The first
-	 * compaction always fires regardless (no prior `summaryUpdatedAt`).
+	 * Minimum elapsed time (ms) since the last compaction before another one
+	 * fires. When unset, the idle gate is disabled. The first compaction
+	 * always fires regardless (no prior `summaryUpdatedAt`).
 	 */
 	compactionIdleMs?: number;
 	/**
-	 * Burst override: when the queue grows to at least this many uncompacted
-	 * observations, fire compaction even if the idle window has not elapsed.
-	 * When unset, no burst override applies and the idle window is strict.
+	 * Queue cap: when uncompacted observations reach this count, fire
+	 * compaction even if the idle window has not elapsed. When unset, only
+	 * the idle gate controls cadence.
 	 */
 	compactionBurstThreshold?: number;
 	/**

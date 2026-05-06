@@ -168,6 +168,10 @@ export interface AgentJsonConfig {
 			messageRange?: { before: number; after: number };
 			embedder?: string;
 		};
+		observationalMemory?: {
+			enabled: boolean;
+			stalenessThresholdMs?: number;
+		};
 	};
 	tools?: AgentJsonToolRef[];
 	skills?: AgentJsonSkillRef[];

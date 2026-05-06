@@ -14,11 +14,17 @@ const SemanticRecallSchema = z.object({
 	embedder: z.string().optional(),
 });
 
+const ObservationalMemoryConfigSchema = z.object({
+	enabled: z.boolean(),
+	stalenessThresholdMs: z.number().int().min(0).optional(),
+});
+
 const MemoryConfigSchema = z.object({
 	enabled: z.boolean(),
 	storage: z.enum(['n8n']),
 	lastMessages: z.number().int().min(1).max(200).optional(),
 	semanticRecall: SemanticRecallSchema.optional(),
+	observationalMemory: ObservationalMemoryConfigSchema.optional(),
 });
 
 const ThinkingConfigSchema = z.object({

@@ -118,7 +118,6 @@ const observe: ObserveFn = async (ctx) => {
 				durationMs: typeof parsed.durationMs === 'number' ? parsed.durationMs : null,
 				schemaVersion: OBSERVATION_SCHEMA_VERSION,
 				createdAt: now,
-				compactedAt: null,
 			});
 		} catch {
 			// skip malformed lines
@@ -174,7 +173,6 @@ const compact: CompactFn = async (ctx) => {
 			durationMs: null,
 			schemaVersion: OBSERVATION_SCHEMA_VERSION,
 			createdAt: new Date(),
-			compactedAt: null,
 		},
 	};
 };
@@ -208,8 +206,8 @@ const sqlite = new SqliteMemory({ url: 'file::memory:' });
 const memory = new Memory().storage(sqlite).observationalMemory({
 	observe,
 	compact,
-	// Low threshold so you actually see the compactor fire in a 5-turn run.
-	compactionMinObservations: 4,
+	// Low burst threshold so you actually see the compactor fire in a 5-turn run.
+	compactionBurstThreshold: 4,
 	stalenessThresholdMs: 24 * 60 * 60 * 1000,
 	formatContext,
 });
@@ -240,14 +238,11 @@ function previewObservations(rows: Observation[]): void {
 	const summaries = rows.filter((r) => r.kind === 'summary');
 	const others = rows.filter((r) => r.kind !== 'summary');
 	console.log(
-		`  totals: ${rows.length} rows (${summaries.length} summaries, ${others.length} others, ${
-			rows.filter((r) => r.compactedAt !== null).length
-		} compacted)`,
+		`  totals: ${rows.length} rows (${summaries.length} summaries, ${others.length} others)`,
 	);
 	for (const r of rows) {
-		const flag = r.compactedAt ? '∅' : '·';
 		const text = typeof r.payload === 'string' ? r.payload : JSON.stringify(r.payload);
-		console.log(`  ${flag} [seq=${r.seq} ${r.kind}] ${text.slice(0, 100)}`);
+		console.log(`  · [${r.kind}] ${text.slice(0, 100)}`);
 	}
 }
 
